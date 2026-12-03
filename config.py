@@ -12,14 +12,15 @@ AUTH_STATE_FILE = BASE_DIR / "auth_state.json"
 
 HOME_URL = "https://ticketon.kz/"
 EVENT_URL = "https://ticketon.kz/concerts/event/tckt2-nonstop-music-festival"
-EVENT_TICKETS_BUTTON_NAME = "Купить билеты От 5 350 ₸ на сайте"
+EVENT_TICKETS_BUTTON_NAME = "на сайте"
 EVENT_TICKETS_BUTTON_TIMEOUT_MS = 15_000
 LIVE_HALL_LOADING_TEXT = "Загружаем схему зала"
 LIVE_HALL_LOAD_TIMEOUT_MS = 60_000
 LIVE_MAP_STABILITY_TIMEOUT_MS = 5_000
-LIVE_SEAT_COLOR_MIN_PIXELS = 40  # цветных пикселей достаточно, чтобы отличить кресло от серого ряда
 LIVE_SECTOR_EXCLUSION_RADIUS_RATIO = 0.35  # не выбирать повторно точку рядом с пустым сектором
 LIVE_SELECTION_UI_TIMEOUT_MS = 5_000
+LIVE_SEAT_RETRY_EXCLUSION_RADIUS_PX = 16
+LIVE_SEAT_RETRY_INTERVAL_MS = 250
 
 # --- Сценарий main.py ---
 CANVAS_SELECTOR = 'canvas[data-engine*="three.js"]'

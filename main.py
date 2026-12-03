@@ -1,7 +1,7 @@
-"""Открытие мероприятия Ticketon и пошаговый клик под ручным подтверждением.
+"""Двухвкладочный live-поиск мест Ticketon под ручным подтверждением.
 
 Запуск:
-    .venv/bin/python main.py
+    .venv/bin/python runner.py --live
 """
 import argparse
 import asyncio
@@ -13,6 +13,7 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from PIL import Image, ImageChops, ImageStat
 from playwright.async_api import (
@@ -96,13 +97,24 @@ def _near(a: Point, b: Point, dist: float) -> bool:
     return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 <= dist ** 2
 
 
-def find_seats(screenshot_path: Path, canvas_box: dict | None = None,
-               blacklist: list[Point] | tuple = ()) -> list[Point]:
+def find_seats(
+    screenshot: Path | bytes,
+    canvas_box: dict | None = None,
+    blacklist: list[Point] | tuple = (),
+    blacklist_radius: int | None = None,
+) -> list[Point]:
     """Ищет до MAX_SEATS отдельных свободных мест. Перебирает SEAT_COLORS по приоритету:
     возвращает места первого цвета, у которого они есть. Координаты относительно canvas.
+    Принимает путь к скриншоту или его байты; байты canvas дают координаты локально к canvas.
     Места рядом с точками из blacklist пропускаются; между выбранными — минимум
     MIN_SEAT_DISTANCE_PX. Скриншот в CSS-масштабе: пиксель = CSS-пиксель."""
-    with Image.open(screenshot_path) as img:
+    image_source = io.BytesIO(screenshot) if isinstance(screenshot, bytes) else screenshot
+    exclusion_radius = (
+        config.BLACKLIST_RADIUS_PX
+        if blacklist_radius is None
+        else blacklist_radius
+    )
+    with Image.open(image_source) as img:
         img = img.convert("RGB")
         if canvas_box:
             left, top = int(canvas_box["x"]), int(canvas_box["y"])
@@ -116,7 +128,7 @@ def find_seats(screenshot_path: Path, canvas_box: dict | None = None,
             for x, y in _color_clusters(px, (left, top, right, bottom), color,
                                         config.SEAT_RGB_TOLERANCE, config.SEAT_MIN_PIXELS):
                 rel = (x - left, y - top)
-                if any(_near(rel, b, config.BLACKLIST_RADIUS_PX) for b in blacklist):
+                if any(_near(rel, b, exclusion_radius) for b in blacklist):
                     continue
                 if any(_near(rel, s, config.MIN_SEAT_DISTANCE_PX) for s in picked):
                     continue
@@ -192,11 +204,10 @@ def _frame_signature(png: bytes) -> Image.Image:
         return img.convert("RGB").resize((64, 64))
 
 
-async def _canvas_painted(canvas: Locator) -> bool:
-    """True, если на canvas появилась непустая картинка и она перестала меняться.
-    Если за CANVAS_TIMEOUT_MS кадр непустой, но так и не стабилизировался (идёт
-    непрерывная анимация), всё равно считаем зал готовым: дальше поиск мест
-    сам отсеет неготовый зал и вызовет перезагрузку."""
+async def _canvas_painted(canvas: Locator, require_stable: bool = False) -> bool:
+    """Ждёт непустой canvas и стабильные кадры.
+    По умолчанию при непрерывной анимации принимает непустую картинку по таймауту;
+    require_stable=True вернёт False, если стабильность не достигнута."""
     deadline = time.monotonic() + config.CANVAS_TIMEOUT_MS / 1000
     prev: Image.Image | None = None
     stable = 0
@@ -215,7 +226,7 @@ async def _canvas_painted(canvas: Locator) -> bool:
             stable = 0
         prev = sig
         await asyncio.sleep(config.HALL_FRAME_INTERVAL_S)
-    return seen_painted
+    return seen_painted and not require_stable
 
 
 async def wait_hall_ready(page: Page, url: str, tag: str = "") -> Locator:
@@ -344,111 +355,206 @@ async def save_link_and_date(
 
 
 async def click_first_pointer_location(
-    context: BrowserContext,
+    page: Page,
     action: str,
     avoid_point: Point | None = None,
+    avoid_radius_px: int | None = None,
+    tag: str = "",
 ) -> Point | None:
-    target_page = next(
-        (candidate for candidate in reversed(context.pages) if not candidate.is_closed()),
-        None,
-    )
-    if target_page is None:
-        print("[!] Нет открытой страницы — клик не выполнялся.")
+    if page.is_closed():
+        log(tag, "[!] Страница закрыта — клик не выполнялся.")
         return None
 
-    viewport = await target_page.evaluate(
+    viewport = await page.evaluate(
         "() => ({width: window.innerWidth, height: window.innerHeight})"
     )
     width, height = viewport["width"], viewport["height"]
     x_min, x_max = int(width * 0.1), int(width * 0.9)
     y_min, y_max = int(height * 0.25), int(height * 0.9)
-    avoid_radius = int(min(width, height) * config.LIVE_SECTOR_EXCLUSION_RADIUS_RATIO)
+    avoid_radius = (
+        avoid_radius_px
+        if avoid_radius_px is not None
+        else int(min(width, height) * config.LIVE_SECTOR_EXCLUSION_RADIUS_RATIO)
+    )
     if x_min >= x_max or y_min >= y_max:
-        print("[!] Окно слишком мало для поиска интерактивной области — клик не выполнялся.")
+        log(tag, "[!] Окно слишком мало для поиска интерактивной области — клик не выполнялся.")
         return None
 
-    print(f"[i] Ищем pointer-точку для {action} случайными движениями курсора.")
-    loading = target_page.get_by_text(config.LIVE_HALL_LOADING_TEXT, exact=True).first
+    log(tag, f"[i] Ищем pointer-точку для {action} случайными движениями курсора.")
+    loading = page.get_by_text(config.LIVE_HALL_LOADING_TEXT, exact=True).first
     deadline = asyncio.get_running_loop().time() + config.LIVE_HALL_LOAD_TIMEOUT_MS / 1000
+    reported_non_canvas_pointer = False
     while asyncio.get_running_loop().time() < deadline:
-        if target_page.is_closed():
-            print("[!] Страница закрыта до загрузки зала — клик не выполнялся.")
+        if page.is_closed():
+            log(tag, "[!] Страница закрыта до загрузки зала — клик не выполнялся.")
             return None
         x = random.randint(x_min, x_max)
         y = random.randint(y_min, y_max)
         if avoid_point is not None and _near((x, y), avoid_point, avoid_radius):
             await asyncio.sleep(0.05)
             continue
-        await target_page.mouse.move(x, y)
+        await page.mouse.move(x, y)
         loading_visible = await loading.is_visible()
-        state = await target_page.evaluate(
+        state = await page.evaluate(
             """([x, y]) => {
-                const target = document.elementFromPoint(x, y);
+                let target = document.elementFromPoint(x, y);
+                while (target && target.shadowRoot) {
+                    const innerTarget = target.shadowRoot.elementFromPoint(x, y);
+                    if (!innerTarget || innerTarget === target) break;
+                    target = innerTarget;
+                }
                 return {
-                    cursor: document.body ? getComputedStyle(document.body).cursor : "auto",
+                    bodyCursor: document.body ? getComputedStyle(document.body).cursor : "auto",
                     targetCursor: target ? getComputedStyle(target).cursor : "auto",
-                    target: target ? target.tagName : null
+                    targetTag: target ? target.tagName : null,
+                    targetIsCanvas: target ? target.tagName === "CANVAS" : false
                 };
             }""",
             [x, y],
         )
+        has_pointer = (
+            state["bodyCursor"] == "pointer"
+            or state["targetCursor"] == "pointer"
+        )
         if (
             not loading_visible
-            and state["cursor"] == "pointer"
-            and state["targetCursor"] == "pointer"
-            and state["target"] not in {None, "BODY", "HTML"}
+            and has_pointer
+            and not state["targetIsCanvas"]
+            and not reported_non_canvas_pointer
         ):
-            print(
-                f"[+] Один клик для {action} в первой найденной точке ({x}, {y}), "
-                f"элемент {state['target']}, cursor=pointer."
+            target_tag = state["targetTag"] or "неизвестный элемент"
+            log(tag, f"[i] Pointer найден на {target_tag}, но это не canvas схемы; точку пропускаем.")
+            reported_non_canvas_pointer = True
+        if (
+            not loading_visible
+            and state["targetIsCanvas"]
+            and has_pointer
+        ):
+            log(
+                tag,
+                f"[+] Один клик для {action} по canvas в точке ({x}, {y}), "
+                "cursor=pointer."
             )
-            await target_page.mouse.click(x, y)
+            await page.mouse.click(x, y)
             return x, y
         await asyncio.sleep(0.1)
 
-    print(
+    log(
+        tag,
         f"[!] Зал не стал готовым за {config.LIVE_HALL_LOAD_TIMEOUT_MS / 1000:g} с "
         "(индикатор загрузки или cursor=auto) — клик не выполнялся."
     )
     return None
 
 
-def _count_live_seat_color_pixels(screenshot: bytes) -> int:
-    with Image.open(io.BytesIO(screenshot)) as image:
-        image = image.convert("RGB")
-        top = int(image.height * 0.15)
-        crop = image.crop((0, top, image.width, image.height))
-        pixels = crop.load()
-        count = 0
-        for y in range(crop.height):
-            for x in range(crop.width):
-                red, green, blue = pixels[x, y]
-                if max(red, green, blue) >= 100 and max(red, green, blue) - min(red, green, blue) >= 40:
-                    count += 1
-        return count
+async def _canvas_at_point(page: Page, point: Point | None = None) -> Locator | None:
+    for selector in (config.CANVAS_SELECTOR, "canvas"):
+        canvases = page.locator(selector)
+        for index in range(await canvases.count()):
+            canvas = canvases.nth(index)
+            if not await canvas.is_visible():
+                continue
+            if point is None:
+                return canvas
+            box = await canvas.bounding_box()
+            if (
+                box is not None
+                and box["x"] <= point[0] < box["x"] + box["width"]
+                and box["y"] <= point[1] < box["y"] + box["height"]
+            ):
+                return canvas
+    return None
 
 
-async def inspect_sector_seats(context: BrowserContext) -> bool | None:
-    page = next(
-        (candidate for candidate in reversed(context.pages) if not candidate.is_closed()),
-        None,
+async def wait_live_canvas_painted(
+    page: Page,
+    action: str,
+    point: Point | None = None,
+    tag: str = "",
+) -> bool:
+    if page.is_closed():
+        log(tag, f"[!] Страница закрыта после {action}; ожидание canvas невозможно.")
+        return False
+
+    canvas = await _canvas_at_point(page, point)
+    if canvas is None:
+        canvas = page.locator(config.CANVAS_SELECTOR).first
+        if await page.locator(config.CANVAS_SELECTOR).count() == 0:
+            canvas = page.locator("canvas").first
+    try:
+        await canvas.wait_for(state="visible", timeout=config.CANVAS_TIMEOUT_MS)
+        painted = await _canvas_painted(canvas, require_stable=True)
+    except PWError as e:
+        message = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+        log(tag, f"[!] Не удалось дождаться canvas после {action}: {message}")
+        return False
+
+    if not painted:
+        log(tag, f"[!] Canvas не отрисовался после {action}; следующий клик пропущен.")
+        return False
+    log(tag, f"[i] Canvas стабилизировался после {action}.")
+    return True
+
+
+async def wait_for_tickets_button(page: Page, tag: str = "") -> Locator | None:
+    tickets_buttons = page.get_by_role(
+        "button",
+        name=config.EVENT_TICKETS_BUTTON_NAME,
+        exact=False,
     )
-    if page is None:
-        print("[!] Нет открытой страницы для проверки сектора.")
+    try:
+        await tickets_buttons.first.wait_for(
+            state="visible",
+            timeout=config.EVENT_TICKETS_BUTTON_TIMEOUT_MS,
+        )
+    except PWTimeout:
+        log(
+            tag,
+            f"[-] Кнопка «{config.EVENT_TICKETS_BUTTON_NAME}» не стала видимой "
+            f"за {config.EVENT_TICKETS_BUTTON_TIMEOUT_MS} мс. Клик не выполнялся."
+        )
+        return None
+
+    visible_buttons = []
+    for index in range(await tickets_buttons.count()):
+        button = tickets_buttons.nth(index)
+        if await button.is_visible():
+            visible_buttons.append(button)
+    if len(visible_buttons) != 1:
+        log(
+            tag,
+            f"[-] Ожидалась одна видимая кнопка «{config.EVENT_TICKETS_BUTTON_NAME}», "
+            f"найдено: {len(visible_buttons)}. Клик не выполнялся."
+        )
+        return None
+    return visible_buttons[0]
+
+
+async def inspect_sector_seats(
+    page: Page,
+    point: Point,
+    tag: str = "",
+) -> bool | None:
+    if page.is_closed():
+        log(tag, "[!] Страница закрыта до проверки сектора.")
+        return None
+
+    canvas = await _canvas_at_point(page, point)
+    if canvas is None:
+        log(tag, "[!] Не найден canvas выбранного сектора.")
         return None
 
     deadline = asyncio.get_running_loop().time() + config.LIVE_MAP_STABILITY_TIMEOUT_MS / 1000
     loading = page.get_by_text(config.LIVE_HALL_LOADING_TEXT, exact=True).first
     previous: Image.Image | None = None
     stable_frames = 0
-    screenshot = None
     while asyncio.get_running_loop().time() < deadline:
         if await loading.is_visible():
             previous = None
             stable_frames = 0
             await asyncio.sleep(0.1)
             continue
-        screenshot = await page.screenshot(scale="css")
+        screenshot = await canvas.screenshot(scale="css")
         signature = _frame_signature(screenshot)
         if previous is not None:
             difference = sum(
@@ -456,27 +562,22 @@ async def inspect_sector_seats(context: BrowserContext) -> bool | None:
             ) / 3
             stable_frames = stable_frames + 1 if difference <= config.HALL_STABLE_DIFF else 0
             if stable_frames >= 2:
-                colored_pixels = _count_live_seat_color_pixels(screenshot)
-                has_seats = colored_pixels >= config.LIVE_SEAT_COLOR_MIN_PIXELS
-                if has_seats:
-                    print(f"[i] В секторе найдены цветные места (пикселей: {colored_pixels}).")
+                seats = await asyncio.to_thread(find_seats, screenshot)
+                if seats:
+                    log(tag, f"[i] В canvas сектора найдены места заданных цветов: {len(seats)}.")
                 else:
-                    print(f"[i] В секторе нет цветных мест (пикселей: {colored_pixels}).")
-                return has_seats
+                    log(tag, f"[i] В canvas сектора нет мест заданных цветов: {config.SEAT_COLORS}.")
+                return bool(seats)
         previous = signature
         await asyncio.sleep(0.15)
 
-    print("[!] Схема сектора не стабилизировалась — переключение сектора пропущено.")
+    log(tag, "[!] Схема сектора не стабилизировалась — переключение сектора пропущено.")
     return None
 
 
-async def zoom_out_one_level(context: BrowserContext) -> bool:
-    page = next(
-        (candidate for candidate in reversed(context.pages) if not candidate.is_closed()),
-        None,
-    )
-    if page is None:
-        print("[!] Нет открытой страницы для уменьшения масштаба.")
+async def zoom_out_one_level(page: Page, tag: str = "") -> bool:
+    if page.is_closed():
+        log(tag, "[!] Страница закрыта до уменьшения масштаба.")
         return False
 
     zoom_out_buttons = page.get_by_role(
@@ -489,11 +590,11 @@ async def zoom_out_one_level(context: BrowserContext) -> bool:
         if await button.is_visible():
             visible_buttons.append(button)
     if len(visible_buttons) == 1:
-        print("[i] Уменьшаем масштаб через кнопку «−».")
+        log(tag, "[i] Уменьшаем масштаб через кнопку «−».")
         await visible_buttons[0].click()
         return True
     if len(visible_buttons) > 1:
-        print(f"[!] Неоднозначные кнопки уменьшения масштаба ({len(visible_buttons)}).")
+        log(tag, f"[!] Неоднозначные кнопки уменьшения масштаба ({len(visible_buttons)}).")
         return False
 
     point = await page.evaluate(
@@ -520,23 +621,23 @@ async def zoom_out_one_level(context: BrowserContext) -> bool:
         }"""
     )
     if point is None:
-        print("[!] Не найдена однозначная кнопка «−» — сектор не меняем.")
+        log(tag, "[!] Не найдена однозначная кнопка «−» — сектор не меняем.")
         return False
 
     x, y = round(point["x"]), round(point["y"])
-    print(f"[i] Уменьшаем масштаб кнопкой «−» ({x}, {y}).")
+    log(tag, f"[i] Уменьшаем масштаб кнопкой «−» ({x}, {y}).")
     await page.mouse.click(x, y)
     return True
 
 
-async def handle_selected_seat(context: BrowserContext) -> bool:
-    page = next(
-        (candidate for candidate in reversed(context.pages) if not candidate.is_closed()),
-        None,
-    )
-    if page is None:
-        print("[!] Нет открытой страницы после выбора места.")
-        return False
+async def handle_selected_seat(
+    page: Page,
+    tag: str = "",
+) -> Literal["done", "retry", "stop"]:
+    """Обрабатывает UI места: done — действие завершено, retry — сигналов пока нет."""
+    if page.is_closed():
+        log(tag, "[!] Страница закрыта после выбора места.")
+        return "stop"
 
     deadline = asyncio.get_running_loop().time() + config.LIVE_SELECTION_UI_TIMEOUT_MS / 1000
     while asyncio.get_running_loop().time() < deadline:
@@ -548,10 +649,19 @@ async def handle_selected_seat(context: BrowserContext) -> bool:
                     return rect.width > 0 && rect.height > 0 &&
                         style.display !== "none" && style.visibility !== "hidden";
                 };
-                const zeros = [...document.querySelectorAll("*")].filter(el =>
+                const elements = [];
+                const roots = [document];
+                for (let index = 0; index < roots.length; index++) {
+                    const descendants = [...roots[index].querySelectorAll("*")];
+                    elements.push(...descendants);
+                    for (const el of descendants) {
+                        if (el.shadowRoot) roots.push(el.shadowRoot);
+                    }
+                }
+                const zeros = elements.filter(el =>
                     el.children.length === 0 && el.textContent.trim() === "0" && visible(el)
                 );
-                const icons = [...document.querySelectorAll("svg")].filter(visible);
+                const icons = elements.filter(el => el.localName === "svg" && visible(el));
                 for (const zero of zeros) {
                     const countRect = zero.getBoundingClientRect();
                     const countX = countRect.left + countRect.width / 2;
@@ -579,9 +689,36 @@ async def handle_selected_seat(context: BrowserContext) -> bool:
         )
         if plus_point is not None:
             x, y = round(plus_point["x"]), round(plus_point["y"])
-            print(f"[+] Найден счётчик с плюсом — один клик по «+» ({x}, {y}).")
+            log(tag, f"[+] Найден счётчик с плюсом — один клик по «+» ({x}, {y}).")
             await page.mouse.click(x, y)
-            return True
+            action_buttons = page.get_by_role(
+                "button",
+                name=re.compile("(Применить|Купить)", re.IGNORECASE),
+            )
+            try:
+                await action_buttons.first.wait_for(
+                    state="visible",
+                    timeout=config.LIVE_SELECTION_UI_TIMEOUT_MS,
+                )
+            except PWTimeout:
+                log(tag, "[!] После «+» не появилась кнопка «Применить» или «Купить»; новые места не выбираем.")
+                return "stop"
+            visible_action_buttons = []
+            for index in range(await action_buttons.count()):
+                button = action_buttons.nth(index)
+                if await button.is_visible():
+                    visible_action_buttons.append(button)
+            if len(visible_action_buttons) != 1:
+                log(
+                    tag,
+                    f"[!] После «+» ожидалась одна кнопка «Применить» или «Купить», "
+                    f"найдено: {len(visible_action_buttons)}; клик пропущен."
+                )
+                return "stop"
+            action_name = (await visible_action_buttons[0].inner_text()).strip()
+            log(tag, f"[+] Нажимаем кнопку «{action_name}» после «+».")
+            await visible_action_buttons[0].click()
+            return "done"
 
         buy_buttons = page.get_by_role("button", name=re.compile("Купить", re.IGNORECASE))
         visible_buy_buttons = []
@@ -590,19 +727,57 @@ async def handle_selected_seat(context: BrowserContext) -> bool:
             if await button.is_visible():
                 visible_buy_buttons.append(button)
         if len(visible_buy_buttons) == 1:
-            print("[+] Плюса нет — нажимаем единственную видимую кнопку «Купить».")
+            log(tag, "[+] Плюса нет — нажимаем единственную видимую кнопку «Купить».")
             await visible_buy_buttons[0].click()
-            return True
+            return "done"
         if len(visible_buy_buttons) > 1:
-            print(f"[!] Найдено несколько видимых кнопок «Купить» ({len(visible_buy_buttons)}); клик пропущен.")
-            return False
+            log(tag, f"[!] Найдено несколько видимых кнопок «Купить» ({len(visible_buy_buttons)}); клик пропущен.")
+            return "stop"
         await asyncio.sleep(0.1)
 
-    print(
-        f"[!] Не появился ни счётчик «+», ни кнопка «Купить» за "
-        f"{config.LIVE_SELECTION_UI_TIMEOUT_MS / 1000:g} с."
-    )
-    return False
+    log(tag, f"[i] После клика интерфейс выбора не появился за {config.LIVE_SELECTION_UI_TIMEOUT_MS / 1000:g} с.")
+    return "retry"
+
+
+async def select_seat_until_action(
+    page: Page,
+    sector_point: Point,
+    click_lock: asyncio.Lock,
+    tag: str = "",
+) -> bool:
+    """Кликает по центрам найденных мест, пока UI не подтвердит выбор."""
+    attempted_seats: list[Point] = []
+    attempt = 1
+    while True:
+        async with click_lock:
+            canvas = await _canvas_at_point(page, sector_point)
+            if canvas is None:
+                log(tag, "[!] Не найден canvas выбранного сектора; поиск места остановлен.")
+                return False
+            screenshot = await canvas.screenshot(scale="css")
+            seats = await asyncio.to_thread(
+                find_seats,
+                screenshot,
+                None,
+                attempted_seats,
+                config.LIVE_SEAT_RETRY_EXCLUSION_RADIUS_PX,
+            )
+            if not seats:
+                log(tag, "[!] На canvas больше нет неиспытанных мест заданных цветов.")
+                return False
+            seat_point = seats[0]
+            log(tag, f"[+] Клик по найденному месту ({seat_point[0]}, {seat_point[1]}), попытка {attempt}.")
+            await canvas.click(position={"x": seat_point[0], "y": seat_point[1]})
+            outcome = await handle_selected_seat(page, tag)
+        if outcome == "done":
+            return True
+        if outcome == "stop":
+            return False
+
+        log(tag, "[i] Признак выбранного места не появился; пробуем другой найденный стул.")
+        attempted_seats.append(seat_point)
+        attempt += 1
+        await asyncio.sleep(config.LIVE_SEAT_RETRY_INTERVAL_MS / 1000)
 
 
 async def book(context: BrowserContext, session_url: str, tag: str = "") -> dict:
@@ -701,8 +876,71 @@ async def book(context: BrowserContext, session_url: str, tag: str = "") -> dict
         raise
 
 
+async def run_live_tab(
+    page: Page,
+    tag: str,
+    seat_action_lock: asyncio.Lock,
+    event_url: str | None = None,
+) -> bool:
+    """Выполняет live-поиск в закреплённой за вкладкой странице."""
+    owned_pages = [page]
+    page.on("popup", lambda popup: owned_pages.append(popup))
+    target_url = event_url or config.EVENT_URL
+
+    window_size = await page.evaluate(
+        "() => ({width: window.innerWidth, height: window.innerHeight})"
+    )
+    log(tag, f"[i] Размер viewport: {window_size['width']}×{window_size['height']}")
+    log(tag, f"[+] Открываем страницу мероприятия: {target_url}")
+    await goto_with_retry(page, target_url, tag)
+    tickets_button = await wait_for_tickets_button(page, tag)
+    if tickets_button is None:
+        return False
+
+    log(tag, "[+] Нажимаем один раз кнопку покупки билетов с меткой «на сайте».")
+    await tickets_button.click()
+    log(tag, "[i] Зал открывается после кнопки билетов.")
+    zoom_point = await click_first_pointer_location(page, "выбора сектора", tag=tag)
+    has_seats = None
+    if zoom_point is not None and await wait_live_canvas_painted(
+        page, "открытия сектора", zoom_point, tag
+    ):
+        has_seats = await inspect_sector_seats(page, zoom_point, tag)
+    if has_seats is False and await zoom_out_one_level(page, tag):
+        if await wait_live_canvas_painted(
+            page, "уменьшения масштаба", zoom_point, tag
+        ):
+            log(tag, "[i] Первый сектор пустой; ищем другой сектор один раз.")
+            zoom_point = await click_first_pointer_location(
+                page,
+                "другого сектора",
+                avoid_point=zoom_point,
+                tag=tag,
+            )
+            if zoom_point is not None and await wait_live_canvas_painted(
+                page, "открытия другого сектора", zoom_point, tag
+            ):
+                has_seats = await inspect_sector_seats(page, zoom_point, tag)
+
+    if has_seats and zoom_point is not None:
+        log(tag, "[i] Ищем доступное место по цветам кресел в canvas.")
+        if await select_seat_until_action(page, zoom_point, seat_action_lock, tag):
+            saved_page = next(
+                (candidate for candidate in reversed(owned_pages) if not candidate.is_closed()),
+                None,
+            )
+            if saved_page is None:
+                log(tag, "[!] Не удалось найти страницу для сохранения ссылки.")
+                return False
+            await save_link_and_date(saved_page, tag=tag)
+            return True
+
+    log(tag, "[i] Дальнейшие действия отключены. Закройте браузер вручную.")
+    return False
+
+
 async def run() -> None:
-    """Открывает зал, выбирает место и сохраняет ссылку/дату после действия."""
+    """Запускает два live-поиска в отдельных вкладках одного Chrome-контекста."""
     async with async_playwright() as p:
         # channel="chrome" — тот же браузер, которым создан профиль в login.py
         context = await p.chromium.launch_persistent_context(
@@ -714,75 +952,44 @@ async def run() -> None:
             args=["--start-maximized", "--disable-blink-features=AutomationControlled"],
         )
         await apply_auth_state(context)
-        page = context.pages[0] if context.pages else await context.new_page()
+        pages = [page for page in context.pages if not page.is_closed()][:2]
+        while len(pages) < 2:
+            pages.append(await context.new_page())
+        if len(context.pages) > 2:
+            print("[i] Используются две вкладки; остальные открытые вкладки профиля не затрагиваются.")
+
+        seat_action_lock = asyncio.Lock()
         try:
-            window_size = await page.evaluate(
-                "() => ({width: window.innerWidth, height: window.innerHeight})"
+            results = await asyncio.gather(
+                *(
+                    run_live_tab(page, f"tab{index}", seat_action_lock)
+                    for index, page in enumerate(pages, start=1)
+                ),
+                return_exceptions=True,
             )
-            print(f"[i] Размер viewport: {window_size['width']}×{window_size['height']}")
-            print(f"[+] Открываем страницу мероприятия: {config.EVENT_URL}")
-            await goto_with_retry(page, config.EVENT_URL)
-            tickets_button = page.get_by_role(
-                "button",
-                name=config.EVENT_TICKETS_BUTTON_NAME,
-                exact=True,
-            )
-            button_count = await tickets_button.count()
-            if button_count != 1:
-                print(
-                    f"[-] Ожидалась одна кнопка «{config.EVENT_TICKETS_BUTTON_NAME}», "
-                    f"найдено: {button_count}. Клик не выполнялся."
-                )
+            errors = []
+            for index, result in enumerate(results, start=1):
+                tag = f"tab{index}"
+                if isinstance(result, Exception):
+                    log(tag, f"[!] Live-сценарий завершился с ошибкой: {type(result).__name__}: {result}")
+                    errors.append(result)
+                elif isinstance(result, BaseException):
+                    raise result
+                elif not result:
+                    log(tag, "[i] Вкладка завершила поиск без сохранения ссылки.")
+
+            print("[i] Оба live-сценария завершены. Браузер останется открыт до ручного закрытия.")
+            if any(not current.is_closed() for current in context.pages):
                 await context.wait_for_event("close", timeout=0)
-                return
-            try:
-                await tickets_button.wait_for(
-                    state="visible",
-                    timeout=config.EVENT_TICKETS_BUTTON_TIMEOUT_MS,
-                )
-            except PWTimeout:
-                print(
-                    f"[-] Кнопка «{config.EVENT_TICKETS_BUTTON_NAME}» не стала видимой "
-                    f"за {config.EVENT_TICKETS_BUTTON_TIMEOUT_MS} мс. Клик не выполнялся."
-                )
-                await context.wait_for_event("close", timeout=0)
-                return
-            print(f"[+] Нажимаем один раз: «{config.EVENT_TICKETS_BUTTON_NAME}»")
-            await tickets_button.click()
-            print("[i] Зал открывается после кнопки билетов.")
-            zoom_point = await click_first_pointer_location(context, "выбора сектора")
-            has_seats = await inspect_sector_seats(context) if zoom_point is not None else None
-            if has_seats is False and await zoom_out_one_level(context):
-                print("[i] Первый сектор пустой; ищем другой сектор один раз.")
-                zoom_point = await click_first_pointer_location(
-                    context,
-                    "другого сектора",
-                    avoid_point=zoom_point,
-                )
-                has_seats = await inspect_sector_seats(context) if zoom_point is not None else None
-            if has_seats:
-                print("[i] Ищем доступное место в выбранном секторе.")
-                seat_point = await click_first_pointer_location(context, "выбора места")
-                if seat_point is not None:
-                    if await handle_selected_seat(context):
-                        saved_page = next(
-                            (candidate for candidate in reversed(context.pages) if not candidate.is_closed()),
-                            None,
-                        )
-                        if saved_page is None:
-                            print("[!] Не удалось найти страницу для сохранения ссылки.")
-                        else:
-                            await save_link_and_date(saved_page)
-            print("[i] Дальнейшие действия отключены. Закройте браузер вручную.")
-            if not context.pages or any(not current.is_closed() for current in context.pages):
-                await context.wait_for_event("close", timeout=0)
+            if errors:
+                raise RuntimeError(f"Live-сценарий завершился с ошибкой в {len(errors)} вкладке(ах).") from errors[0]
         finally:
             await context.close()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Открыть зал, выполнить зум-клик, выбрать место и обработать +/Купить"
+        description="Запустить два live-поиска места в отдельных вкладках Chrome"
     )
     parser.parse_args()
     try:
