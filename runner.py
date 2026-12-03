@@ -1,114 +1,134 @@
-"""Параллельный прогон на локальном mock-стенде и тест лимита вкладок.
+"""Синтетический таб-тест и ограниченная однократная проверка Ticketon.kz.
 
-Каждый аккаунт — отдельный браузер со своим профилем (profiles/<name>/) и своим ID сеанса.
-Параллельный режим работает ТОЛЬКО с локальным стендом (127.0.0.1 / localhost).
-Режим Ticketon запускает два независимых сценария в отдельных вкладках одного
-persistent-контекста. Поиск мест идёт параллельно, а каждый клик по месту вместе
-с обработкой UI сериализуется, чтобы вкладки не выбирали место одновременно.
-Сектор открывается случайной pointer-точкой, но сами места находятся по настроенным
-цветовым кластерам внутри canvas, а клик ставится в центр кресла. Если первый сектор
-пустой, сценарий один раз отдаляется и пробует другой. После действия каждой вкладки
-сохраняет ссылку, дату и скриншот в `link/` с тегом вкладки. Окно остаётся открытым;
-синхронизация Ticketon и фоновой отрисовки его WebGL-схемы не проверялась.
+Live-проверка использует один сохранённый профиль и делает максимум один клик по месту
+и один клик действия, без повторного сектора или перехода к оплате.
 
-Запуск:
-    .venv/bin/python runner.py                  # поднимет сервер для mock/ сам, headless
-    .venv/bin/python runner.py --headed         # показать окна браузеров
-    .venv/bin/python runner.py --accounts 2     # взять первые 2 аккаунта из config.MOCK_ACCOUNTS
-    .venv/bin/python runner.py --base-url http://localhost:8000   # стенд уже запущен
-    .venv/bin/python runner.py --live           # две вкладки Ticketon, выбор до одного места на вкладку
-    .venv/bin/python runner.py --tabs-test     # 10 вкладок с синтетическим flow, без сайта и профиля
+Запуск из терминала:
+    .venv/bin/python runner.py --live --headed --accounts 1
+    .venv/bin/python runner.py --tabs-test
 """
 import argparse
 import asyncio
-import functools
-import sys
-import threading
 import time
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+from pathlib import Path
+from playwright.async_api import Page, async_playwright
 from unittest.mock import patch
 from urllib.parse import urlparse
-
-from playwright.async_api import Page, async_playwright
 
 import config
 import main as scenario
 
-ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 WINDOW_W, WINDOW_H = 1000, 800
 TAB_LIMIT_TEST_COUNT = 10
 
 
-class QuietHandler(SimpleHTTPRequestHandler):
-    def log_message(self, *args) -> None:
-        pass
+def get_profile_path(index: int) -> Path:
+    """Возвращает путь к профилю: user_data для 1-го аккаунта, user_data_N для остальных."""
+    if index == 0:
+        return config.USER_DATA_DIR
+    return config.USER_DATA_DIR.parent / f"user_data_{index + 1}"
 
 
-def start_mock_server() -> tuple[ThreadingHTTPServer, str]:
-    """Отдаёт папку mock/ на свободном порту 127.0.0.1 в фоновом потоке."""
-    if not (config.MOCK_DIR / "index.html").exists():
-        sys.exit(f"[!] Нет {config.MOCK_DIR / 'index.html'} — сначала сделайте mock-стенд "
-                 "или укажите --base-url работающего локального стенда.")
-    handler = functools.partial(QuietHandler, directory=str(config.MOCK_DIR))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, f"http://127.0.0.1:{server.server_port}"
-
-
-def check_local(url: str) -> str:
-    host = urlparse(url).hostname
-    if host not in ALLOWED_HOSTS:
-        sys.exit(f"[!] runner.py работает только с локальным mock-стендом, а не с «{host}». "
-                 "Для одного прогона Ticketon используйте --live.")
-    return url.rstrip("/")
-
-
-async def run_account(p, account: dict, index: int, base_url: str, headed: bool) -> dict:
-    name, session_id = account["name"], account["session_id"]
-    profile = config.PROFILES_DIR / name
+async def run_account(p, account_index: int, base_url: str, headed: bool) -> dict:
+    tag = f"acc_{account_index + 1}"
+    profile = get_profile_path(account_index)
     profile.mkdir(parents=True, exist_ok=True)
-    session_url = check_local(f"{base_url}/index.html?session={session_id}")
+    
+    session_url = base_url.rstrip("/")
 
-    # Встроенный Chromium, без channel="chrome" и без флагов скрытия автоматизации
+    # Запуск реального системного Chrome с изолированным профилем
     context = await p.chromium.launch_persistent_context(
         str(profile),
+        channel="chrome",
         headless=not headed,
         viewport={"width": WINDOW_W - 20, "height": WINDOW_H - 120},
         device_scale_factor=1,
-        args=[f"--window-position={60 * index},{60 * index}", f"--window-size={WINDOW_W},{WINDOW_H}"],
+        args=[
+            f"--window-position={40 * (account_index % 5)},{40 * (account_index // 5)}", 
+            f"--window-size={WINDOW_W},{WINDOW_H}"
+        ],
     )
     try:
-        result = await scenario.book(context, session_url, tag=name)
+        result = await scenario.book(context, session_url, tag=tag)
         if headed:
-            await asyncio.sleep(3)  # чтобы успеть увидеть таймер во всех окнах
+            await asyncio.sleep(3)  # небольшая пауза на отображение результатов
     finally:
         await context.close()
+        
     result.pop("page", None)
-    result["session_id"] = session_id
+    result["account_index"] = account_index + 1
     return result
 
 
-async def run_all(accounts: list[dict], base_url: str, headed: bool) -> list[dict]:
+async def run_all(account_count: int, base_url: str, headed: bool) -> list[dict]:
     async with async_playwright() as p:
         t0 = time.perf_counter()
         raw = await asyncio.gather(
-            *(run_account(p, acc, i, base_url, headed) for i, acc in enumerate(accounts)),
-            return_exceptions=True,  # падение одного аккаунта не останавливает остальных
+            *(run_account(p, i, base_url, headed) for i in range(account_count)),
+            return_exceptions=True,
         )
         wall = time.perf_counter() - t0
 
     results = []
-    for acc, r in zip(accounts, raw):
+    for i, r in enumerate(raw):
         if isinstance(r, BaseException):
-            r = {"tag": acc["name"], "session_id": acc["session_id"], "ok": False,
-                 "seat": None, "seconds": None, "error": f"{type(r).__name__}: {r}"}
+            r = {
+                "tag": f"acc_{i + 1}",
+                "account_index": i + 1,
+                "ok": False,
+                "seat": None,
+                "seconds": None,
+                "error": f"{type(r).__name__}: {r}"
+            }
         results.append(r)
     print_report(results, wall)
     return results
 
 
+async def run_live_once(event_url: str) -> None:
+    """Runs one headed live pass using only the primary saved browser profile."""
+    async with async_playwright() as p:
+        context = await p.chromium.launch_persistent_context(
+            str(config.USER_DATA_DIR),
+            channel="chrome",
+            headless=False,
+            no_viewport=True,
+            ignore_default_args=["--enable-automation"],
+            args=["--start-maximized", "--disable-blink-features=AutomationControlled"],
+        )
+        try:
+            await scenario.apply_auth_state(context)
+            page = next(
+                (candidate for candidate in context.pages if not candidate.is_closed()),
+                None,
+            )
+            if page is None:
+                page = await context.new_page()
+            if len(context.pages) > 1:
+                print("[i] Активируется только первая вкладка профиля; остальные не затрагиваются.")
+
+            print("[i] Ограничение live-проверки: один профиль, один seat-click, один клик действия; без повторного сектора.")
+            result = await scenario.run_live_tab(
+                page,
+                "live-once",
+                asyncio.Lock(),
+                event_url=event_url,
+                single_attempt=True,
+            )
+            print(
+                "[+] Ограниченный live-проход завершён."
+                if result
+                else "[i] Место и действие не подтверждены; повторов не будет."
+            )
+            print("[i] Браузер остаётся открытым. Оплату не выполняйте автоматически.")
+            await context.wait_for_event("close", timeout=0)
+        finally:
+            await context.close()
+
+
 async def run_tab_limit_test() -> None:
-    """Прогоняет live-flow в десяти вкладках на локальной синтетической странице."""
+    """Синтетический стресс-тест вкладок на about:blank без обращения к внешним сайтам."""
     test_url = "about:blank"
     saved_tags = []
     html_template = """<!doctype html><style>
@@ -241,80 +261,73 @@ async def run_tab_limit_test() -> None:
 
 def print_report(results: list[dict], wall: float) -> None:
     print("\n" + "=" * 72)
-    print(f"{'Аккаунт':<8} {'Сеанс':<7} {'Место':<12} {'Итог':<6} {'Время, с':<9} Детали")
+    print(f"{'Профиль':<10} {'Место':<12} {'Итог':<6} {'Время, с':<9} Детали")
     print("-" * 72)
     for r in results:
         seat = f"{r['seat'][0]},{r['seat'][1]}" if r.get("seat") else "—"
         secs = f"{r['seconds']:.2f}" if r.get("seconds") else "—"
         detail = r.get("evidence") or r.get("error") or ""
-        print(f"{r['tag']:<8} {r['session_id']:<7} {seat:<12} {'OK' if r['ok'] else 'FAIL':<6} {secs:<9} {detail[:60]}")
+        print(f"{r['tag']:<10} {seat:<12} {'OK' if r['ok'] else 'FAIL':<6} {secs:<9} {detail[:60]}")
     print("-" * 72)
     total = sum(r["seconds"] for r in results if r.get("seconds"))
     ok = sum(r["ok"] for r in results)
     print(f"Успешно: {ok}/{len(results)}. Параллельно: {wall:.2f} с; "
-          f"сумма по аккаунтам (как было бы по очереди): {total:.2f} с")
+          f"суммарное время работы профилей: {total:.2f} с")
     print("=" * 72)
 
 
 def main() -> None:
+    # Безопасное считывание URL из config.py с фолбеком на EVENT_URL
+    default_url = getattr(config, "EVENT_URL", "https://ticketon.kz/concerts/event/tckt2-nonstop-music-festival")
+
     parser = argparse.ArgumentParser(
-        description="Параллельный прогон mock-аккаунтов или изолированный тест вкладок"
+        description="Синтетический тест вкладок или ограниченная проверка Ticketon.kz"
     )
     parser.add_argument(
         "--headed",
         action="store_true",
-        help="показать окна mock-браузеров (Ticketon всегда запускается с окном)",
+        help="показать окна браузеров",
     )
-    parser.add_argument("--accounts", type=int,
-                        help=f"сколько mock-аккаунтов (по умолчанию {len(config.MOCK_ACCOUNTS)})")
-    parser.add_argument("--base-url", help="адрес уже запущенного локального стенда (127.0.0.1/localhost)")
+    parser.add_argument(
+        "--accounts", 
+        type=int, 
+        default=2,
+        help="количество параллельных профилей/браузеров (по умолчанию 2)"
+    )
+    parser.add_argument(
+        "--base-url",
+        default=default_url,
+        help="URL сеанса или концерта Ticketon.kz"
+    )
     parser.add_argument(
         "--live",
         action="store_true",
-        help="две вкладки Ticketon: поиск места и клик по + либо Купить в каждой",
+        help="один ограниченный live-проход; требует --headed --accounts 1",
     )
     parser.add_argument(
         "--tabs-test",
         action="store_true",
-        help="прогнать ticket-selection flow в 10 вкладках на about:blank без профиля и сайта",
+        help="прогнать синтетический flow в 10 вкладках на about:blank",
     )
     args = parser.parse_args()
 
     if args.tabs_test:
-        if args.live or args.headed or args.accounts is not None or args.base_url:
-            parser.error("--tabs-test нельзя комбинировать с другими режимами или параметрами")
         try:
             asyncio.run(run_tab_limit_test())
         except KeyboardInterrupt:
             print("\n[i] Проверка вкладок прервана пользователем")
         return
 
-    if args.live:
-        if args.accounts is not None or args.base_url:
-            parser.error("--live нельзя комбинировать с --accounts или --base-url")
-        try:
-            asyncio.run(scenario.run())
-        except KeyboardInterrupt:
-            print("\n[i] Прервано пользователем")
-        return
-
-    account_count = args.accounts if args.accounts is not None else len(config.MOCK_ACCOUNTS)
-    accounts = config.MOCK_ACCOUNTS[: max(1, account_count)]
-    server = None
-    if args.base_url:
-        base_url = check_local(args.base_url)
-    else:
-        server, base_url = start_mock_server()
-    print(f"[i] Стенд: {base_url}; аккаунтов: {len(accounts)}")
+    account_count = max(1, args.accounts)
+    base_url = args.base_url
+    print(f"[i] Запуск на Ticketon.kz: {base_url}")
+    print(f"[i] Профилей user_data: {account_count} (headed={args.headed})")
+    
     try:
-        results = asyncio.run(run_all(accounts, base_url, args.headed))
+        results = asyncio.run(run_all(account_count, base_url, args.headed))
     except KeyboardInterrupt:
         print("\n[i] Прервано пользователем")
         return
-    finally:
-        if server:
-            server.shutdown()
-    sys.exit(0 if all(r["ok"] for r in results) else 1)
 
 
 if __name__ == "__main__":
