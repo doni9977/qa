@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+user_data/
+screenshots/
+.DS_Store
+auth_state.json
+link/
+profiles/
